@@ -5,7 +5,8 @@ const path = require('node:path')
 const { execFile } = require('node:child_process')
 const { promisify } = require('node:util')
 
-const { chromium } = require('playwright')
+// Load browser support only when a network check is actually needed.
+const getChromium = () => require('playwright').chromium
 
 const execFileAsync = promisify(execFile)
 const root = process.env.GITHUB_WORKSPACE || process.cwd()
@@ -67,7 +68,7 @@ function fail(details) {
 
 function parseIssueBody(body) {
   const sections = new Map()
-  const pattern = /^###\s+(.+?)\s*\n+([\s\S]*?)(?=^###\s+|\s*$)/gm
+  const pattern = /^###\s+(.+?)\s*\n+([\s\S]*?)(?=^###\s+|(?![\s\S]))/gm
 
   for (const match of body.matchAll(pattern)) {
     const value = match[2].trim()
@@ -182,7 +183,7 @@ async function assertPublicUrl(value) {
 async function validateFriendPage(pageUrl, site) {
   await assertPublicUrl(pageUrl)
 
-  const browser = await chromium.launch({ headless: true })
+  const browser = await getChromium().launch({ headless: true })
   const context = await browser.newContext({
     userAgent: 'IrisFriendLinkChecker/1.0',
     ignoreHTTPSErrors: false
@@ -293,7 +294,7 @@ async function validateAvatarUrl(avatarUrl, site) {
 
   const siteOrigin = new URL(site.friendPage || site.url)
   const checkUrl = new URL('/__friend-link-avatar-check__', siteOrigin)
-  const browser = await chromium.launch({ headless: true })
+  const browser = await getChromium().launch({ headless: true })
   const context = await browser.newContext({
     userAgent: 'IrisFriendLinkChecker/1.0',
     ignoreHTTPSErrors: false
@@ -453,7 +454,19 @@ async function updateLinksFile(config, request, issueNumber) {
       }
     })
 
-  if (duplicate) return { duplicate }
+  const existing = data.friends.flatMap((item) => item.link_list || [])
+    .find((friend) => friend.issue_id === issueNumber)
+  if (duplicate && duplicate !== existing) return { duplicate }
+  if (existing) {
+    const before = JSON.stringify(existing)
+    if (existing.avatar !== request.avatar) delete existing.avatar_cache
+    Object.assign(existing, {
+      name: request.name, intro: request.description, link: request.url, avatar: request.avatar
+    })
+    if (JSON.stringify(existing) === before) return { duplicate: existing }
+    await fs.writeFile(linksPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    return { duplicate: null }
+  }
 
   group.link_list.push({
     name: request.name,
@@ -467,17 +480,17 @@ async function updateLinksFile(config, request, issueNumber) {
   return { duplicate: null }
 }
 
-async function commitAndPush(request, issueNumber) {
+async function commitAndPush(config, request, issueNumber) {
   await execFileAsync('git', ['config', 'user.name', 'github-actions[bot]'], { cwd: root })
   await execFileAsync(
     'git',
     ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'],
     { cwd: root }
   )
-  await execFileAsync('git', ['add', 'public/links.json'], { cwd: root })
+  await execFileAsync('git', ['add', '--', config.linksFile], { cwd: root })
   await execFileAsync(
     'git',
-    ['commit', '-m', `chore(links): add ${request.name} (#${issueNumber})`],
+    ['commit', '-m', `chore(links): update ${request.name} (#${issueNumber})`],
     {
       cwd: root
     }
@@ -518,8 +531,11 @@ async function waitForBranchHead(github, owner, repo, branch, expectedSha) {
 }
 
 module.exports = async ({ github, context, core }) => {
-  const issue = context.payload.issue
-  if (!issue) return
+  if (!context.payload.issue) return
+  // Read the latest form, including corrections made after this event was queued.
+  const { data: issue } = await github.rest.issues.get({
+    ...context.repo, issue_number: context.payload.issue.number
+  })
 
   const config = JSON.parse(await fs.readFile(configPath, 'utf8'))
   const { owner, repo } = context.repo
@@ -572,7 +588,7 @@ module.exports = async ({ github, context, core }) => {
     } else if (commenter !== issue.user.login) {
       core.info('Only the issue author can trigger revalidation without a review command.')
       return
-    } else if (!issueLabels.has(config.labels.needsUpdate)) {
+    } else if (!issueLabels.has(config.labels.needsUpdate) && !/^\/recheck\s*$/i.test(commentBody)) {
       core.info('Issue author comments only trigger revalidation while needs-update is set.')
       return
     }
@@ -663,7 +679,7 @@ module.exports = async ({ github, context, core }) => {
       return
     }
 
-    const pushedSha = await commitAndPush(request, issueNumber)
+    const pushedSha = await commitAndPush(config, request, issueNumber)
     const defaultBranch = context.payload.repository.default_branch
     let deployTriggered = true
     try {
@@ -686,11 +702,11 @@ module.exports = async ({ github, context, core }) => {
       issueNumber,
       [
         isForceApproval
-          ? `维护者已强制通过，已添加友链 **${request.name}**。`
-          : `自动校验通过，已添加友链 **${request.name}**。`,
+          ? `维护者已强制通过，已保存友链 **${request.name}**。`
+          : `自动校验通过，已保存友链 **${request.name}**。`,
         isForceApproval
-          ? `A maintainer force-approved and added **${request.name}**.`
-          : `Automated validation passed and **${request.name}** has been added.`,
+          ? `A maintainer force-approved and saved **${request.name}**.`
+          : `Automated validation passed and **${request.name}** has been saved.`,
         '',
         `申请者友链页面 / Applicant friend-links page: ${finalFriendPage}`,
         `本站友链页面 / Iris friend-links page: ${config.site.friendPage}`,
@@ -732,6 +748,8 @@ module.exports = async ({ github, context, core }) => {
         `- 描述 / Description: ${config.site.description}`
       ].join('\n')
     )
-    core.setFailed(error.message)
+    if (!isFriendLinkError) core.setFailed(error.message)
   }
 }
+
+module.exports.testing = { parseIssueBody, updateLinksFile }

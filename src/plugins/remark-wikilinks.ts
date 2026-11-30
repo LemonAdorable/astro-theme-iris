@@ -36,7 +36,7 @@ function parseWikilink(match: string): { slug: string; displayText: string } | n
   }
 
   // Remove .md or .mdx extension if present
-  slug = slug.replace(/\.(md|mdx)$/, '')
+  slug = slug.replace(/\.(md|mdx)(?=#|$)/, '')
 
   return { slug, displayText }
 }
@@ -48,7 +48,7 @@ function normalizeSlug(slug: string): string {
   return slug
     .toLowerCase()
     .replace(/\s+/g, '-')
-    .replace(/[^\w\-/]/g, '')
+    .replace(/[^\p{L}\p{N}_\-/]/gu, '')
 }
 
 export const remarkWikilinks: Plugin<[WikilinkOptions?], Root> = function (options = {}) {
@@ -60,7 +60,7 @@ export const remarkWikilinks: Plugin<[WikilinkOptions?], Root> = function (optio
     const foundLinks: string[] = []
 
     visit(tree, 'text', (node: Text, index, parent) => {
-      if (!parent || index === undefined) return
+      if (!parent || index === undefined || parent.type === 'link' || parent.type === 'linkReference') return
 
       const text = node.value
       const matches = [...text.matchAll(WIKILINK_REGEX)]
@@ -76,6 +76,9 @@ export const remarkWikilinks: Plugin<[WikilinkOptions?], Root> = function (optio
         if (!parsed) continue
 
         const { slug, displayText } = parsed
+        const hashIndex = slug.indexOf('#')
+        const target = hashIndex < 0 ? slug : slug.slice(0, hashIndex)
+        const anchor = hashIndex < 0 ? '' : slug.slice(hashIndex)
         const matchStart = match.index!
         const matchEnd = matchStart + match[0].length
 
@@ -89,20 +92,20 @@ export const remarkWikilinks: Plugin<[WikilinkOptions?], Root> = function (optio
 
         // Determine the link URL
         let linkUrl: string
-        if (slug.startsWith('../') || slug.startsWith('./')) {
+        if (!target || target.startsWith('../') || target.startsWith('./')) {
           // Relative path - keep as is
-          linkUrl = slug
+          linkUrl = target + anchor
         } else {
           // Convert to absolute path
-          const normalizedSlug = normalizeSlug(slug)
-          linkUrl = `${contentBasePath}/${normalizedSlug}`
+          const normalizedSlug = normalizeSlug(target)
+          linkUrl = `${contentBasePath}/${normalizedSlug}${anchor}`
 
           // Record the link for backlink processing
           foundLinks.push(normalizedSlug)
         }
 
         // Check if the link is valid (if validSlugs provided)
-        const isValid = !validSlugs || validSlugs.has(normalizeSlug(slug))
+        const isValid = !target || !validSlugs || validSlugs.has(normalizeSlug(target))
 
         // Create link node
         const linkNode: Link = {
@@ -133,6 +136,7 @@ export const remarkWikilinks: Plugin<[WikilinkOptions?], Root> = function (optio
       // Replace the text node with new nodes
       if (newChildren.length > 0) {
         parent.children.splice(index, 1, ...newChildren)
+        return index + newChildren.length
       }
     })
 

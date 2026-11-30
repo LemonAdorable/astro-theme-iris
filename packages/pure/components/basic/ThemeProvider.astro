@@ -4,19 +4,23 @@
 
 {/* Use inline mode to quick load color, which can avoid splash */}
 <script is:inline>
-  function simpleSetTheme() {
+  function simpleSetTheme(root = document.documentElement) {
     let theme = localStorage.getItem('theme')
     // If undefined or 'system', get from system
     if (!theme || theme === 'system') {
       theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
     }
-    document.documentElement.classList.toggle('dark', theme === 'dark')
+    root.classList.toggle('dark', theme === 'dark')
+    if (root.dataset.theme !== theme) {
+      root.dataset.theme = theme
+    }
     document
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute('content', theme === 'dark' ? '#0B0B10' : '#FCFCFD')
   }
   simpleSetTheme()
-  document.addEventListener('astro:page-load', () => simpleSetTheme())
+  document.addEventListener('astro:before-swap', (event) => simpleSetTheme(event.newDocument.documentElement))
+  document.addEventListener('astro:after-swap', () => simpleSetTheme())
 </script>
 
 <script>

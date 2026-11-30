@@ -98,7 +98,7 @@ The automation uses these files:
 
 - `.github/ISSUE_TEMPLATE/friend-link.yml` collects the application.
 - `.github/friend-link.config.json` defines your site information and target friend group.
-- `.github/workflows/friend-link-checker.yml` listens for new issues and author comments.
+- `.github/workflows/friend-link-checker.yml` listens for new, reopened and edited issues, as well as author comments.
 - After approval, the checker commits the friend link and explicitly dispatches the configured Pages
   workflow. GitHub does not trigger another workflow from a push made with the default
   `GITHUB_TOKEN`.
@@ -120,6 +120,14 @@ validation again. A successful technical validation does not add the link immedi
 the `friend-link: awaiting-review` label and waits for a maintainer with repository write access.
 Maintainers can comment `/approve` to revalidate and add the link, or `/reject reason` to reject
 and close it.
+
+## 修改已有友链
+
+1. 找到原来的友链申请 Issue，编辑正文中的名称、首页、友链页、描述或头像地址，保留表单标题。
+2. 保存后自动重新校验。如果只是修复了自己的网站，或需要再次校验，由原申请者评论 `/recheck` 即可；已关闭的 Issue 也支持此操作。
+3. 技术校验通过后，等待维护者评论 `/approve`。机器人按原 Issue 更新已有记录，修改域名也不会重复添加；头像变化时会清除旧头像缓存。
+
+没有关联申请 Issue 的旧友链，请通过 PR 修改 `public/links.json`。新提交的 Issue 不会覆盖其他申请的记录。
 
 ## Integrated with `Friend-Circle-Lite`
 

@@ -231,21 +231,36 @@ const sponsorsData = [
 <style>
   .deck-container {
     position: relative;
+    display: grid;
+    gap: 80vh;
     padding-bottom: 2rem;
+  }
+
+  /* A final grid row gives the last card room to remain pinned. */
+  .deck-container::after {
+    content: '';
+    display: block;
   }
 
   .sticky-card {
     position: sticky;
     width: 100%;
-    /* margin-bottom defines the scroll space before the NEXT card starts covering this one */
-    margin-bottom: 80vh; 
+    /* Use the parent's gap: margins also constrain the sticky containing block. */
+    align-self: start;
     transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1);
   }
 
-  .sticky-card:last-child {
-    margin-bottom: 0;
-  }
   
+  .gpg-card {
+    max-height: calc(100dvh - 12rem);
+    overflow-y: auto;
+    justify-content: safe center;
+  }
+
+  .gpg-card > * {
+    flex-shrink: 0;
+  }
+
   /* Natural height cards with internal scrolling only if they exceed viewport */
   .glass-card {
     max-height: calc(100vh - 12rem);
@@ -282,12 +297,19 @@ const sponsorsData = [
   }
 
   @media (max-height: 700px) {
+    .deck-container {
+      gap: 2rem;
+      padding-bottom: 2rem;
+    }
+    .deck-container::after {
+      display: none;
+    }
     .sticky-card {
       position: relative;
       top: 0 !important;
-      margin-bottom: 2rem;
     }
-    .glass-card {
+    .glass-card,
+    .gpg-card {
       max-height: none;
     }
   }
@@ -316,6 +338,10 @@ const sponsorsData = [
       margin-top: 2rem;
     }
 
+    .deck-container::after {
+      display: none;
+    }
+
     .deck-container {
       display: grid;
       gap: 1.25rem;
@@ -328,7 +354,8 @@ const sponsorsData = [
       margin-bottom: 0;
     }
 
-    .glass-card {
+    .glass-card,
+    .gpg-card {
       max-height: none;
       overflow: visible;
       padding: 1.25rem !important;

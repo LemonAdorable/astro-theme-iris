@@ -6,7 +6,7 @@ export function listenThemeChange(theme?: string) {
   // If theme is specified, no need to listen window theme change
   if (theme && theme !== 'system') return
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
-    setTheme(e.matches ? 'dark' : 'light')
+    if (!getTheme() || getTheme() === 'system') setTheme(e.matches ? 'dark' : 'light')
   })
 }
 
@@ -16,7 +16,7 @@ export function setTheme(theme?: string, save = false) {
     if (!themes.includes(theme)) return
     if (save) localStorage.setItem('theme', theme)
   } else {
-    theme = getTheme() ?? undefined
+    theme = getTheme() ?? 'system'
     if (save) {
       // Set theme equals undefined, switch cycle in ['system', 'dark', 'light']
       const currentIndex = themes.indexOf(theme ?? 'system')
@@ -27,12 +27,13 @@ export function setTheme(theme?: string, save = false) {
   let targetTheme = theme
   if (theme === 'system') {
     targetTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-    // Listen theme change
-    listenThemeChange(theme)
   }
 
   // Set theme
   document.documentElement.classList.toggle('dark', targetTheme === 'dark')
+  if (document.documentElement.dataset.theme !== targetTheme) {
+    document.documentElement.dataset.theme = targetTheme
+  }
   document
     .querySelector('meta[name="theme-color"]')
     ?.setAttribute('content', targetTheme === 'dark' ? '#0B0B10' : '#FCFCFD')
