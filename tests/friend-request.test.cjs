@@ -54,3 +54,35 @@ test('an unrelated commenter cannot trigger a correction or approve it', async (
   assert.match(info[1], /no write permission/)
   assert.match(info[2], /no write permission/)
 })
+
+const { decodeLinkTarget, hasBacklink } = require('../.github/scripts/process-friend-request.cjs').testing
+const target = 'https://lemonadorable.github.io/'
+const encodedTarget = '68-74-74-70-73-3a-2f-2f-6c-65-6d-6f-6e-61-64-6f-72-61-62-6c-65-2e-67-69-74-68-75-62-2e-69-6f-2f'
+
+test('recognizes the encoded data-href used by issue 38 and normal links', () => {
+  assert.equal(decodeLinkTarget(encodedTarget), target)
+  assert.equal(hasBacklink([{ href: 'https://blog.starsalt.cc/friend#', dataHref: encodedTarget }], target), true)
+  assert.equal(hasBacklink([{ href: target }], target), true)
+  assert.equal(hasBacklink([{ href: '#', dataHref: target }], target), true)
+  assert.equal(hasBacklink([{ dataHref: encodedTarget.toUpperCase() }], target), true)
+})
+
+test('rejects text-only matches, lookalike domains, script URLs and malformed encodings', () => {
+  for (const value of ['灵的梦境', '#', 'javascript:alert(1)', 'https://lemonadorable.github.io.evil.test/',
+    'https://evil.test/?url=https://lemonadorable.github.io/', 'https://lemonadorable.github.io@evil.test/',
+    '68-74-zz', 'file://lemonadorable.github.io/', 'a'.repeat(8193)]) {
+    assert.equal(hasBacklink([{ href: value, dataHref: value }], target), false, value)
+  }
+})
+
+test('waits for asynchronous cards and stops when no backlink appears', async () => {
+  const { waitForBacklink } = require('../.github/scripts/process-friend-request.cjs').testing
+  let loaded = false
+  const page = {
+    locator: () => ({ evaluateAll: async (read) => read(loaded ? [{ href: '#', getAttribute: () => encodedTarget }] : []) }),
+    waitForTimeout: async () => { loaded = true }
+  }
+  assert.equal(await waitForBacklink(page, target, 1000), true)
+  loaded = false
+  assert.equal(await waitForBacklink(page, target, 0), false)
+})

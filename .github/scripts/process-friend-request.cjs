@@ -180,6 +180,46 @@ async function assertPublicUrl(value) {
   }
 }
 
+// Some friend-card components keep their click destination in data-href while
+// href remains "#". Decode data only; never execute page-provided JavaScript.
+function decodeLinkTarget(value) {
+  if (typeof value !== 'string' || value.length > 8192) return ''
+  let decoded = value.trim()
+  if (/^[0-9a-f]{2}(?:-[0-9a-f]{2})+$/i.test(decoded)) {
+    decoded = Buffer.from(decoded.replace(/-/g, ''), 'hex').toString('utf8')
+  }
+  return normalizeHttpUrl(decoded)
+}
+
+function hasBacklink(links, siteUrl) {
+  const targetHost = new URL(siteUrl).hostname.toLowerCase()
+  return links.some(({ href, dataHref }) => [href, dataHref].some((value) => {
+    const url = decodeLinkTarget(value)
+    return url && new URL(url).hostname.toLowerCase() === targetHost
+  }))
+}
+
+async function waitForBacklink(page, siteUrl, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs
+  do {
+    try {
+      const links = await page.locator('a[href], a[data-href]').evaluateAll((elements) =>
+        elements.map((element) => ({
+          href: element.href,
+          dataHref: element.getAttribute('data-href')
+        }))
+      )
+      if (hasBacklink(links, siteUrl)) return true
+    } catch (error) {
+      // A JavaScript verification page may navigate while the DOM is inspected.
+      if (!/Execution context was destroyed|Cannot find context/.test(error.message)) throw error
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    await page.waitForTimeout(Math.min(500, remaining))
+  } while (true)
+}
+
 async function validateFriendPage(pageUrl, site) {
   await assertPublicUrl(pageUrl)
 
@@ -207,7 +247,6 @@ async function validateFriendPage(pageUrl, site) {
       waitUntil: 'domcontentloaded',
       timeout: PAGE_NAVIGATION_TIMEOUT_MS
     })
-    await page.waitForTimeout(2_000)
 
     if (blockedNavigation) {
       fail({
@@ -235,34 +274,33 @@ async function validateFriendPage(pageUrl, site) {
       })
     }
 
+    const foundBacklink = await waitForBacklink(page, site.url)
     const finalUrl = page.url()
     await assertPublicUrl(finalUrl)
-
-    const target = new URL(site.url)
-    const targetHost = target.hostname.toLowerCase()
-    const targetUrl = normalizeComparableUrl(site.url)
-    const links = await page
-      .locator('a[href]')
-      .evaluateAll((elements) => elements.map((element) => element.href))
-    const hasBacklink = links.some((href) => {
-      try {
-        const candidate = new URL(href)
-        return (
-          candidate.hostname.toLowerCase() === targetHost ||
-          normalizeComparableUrl(candidate.toString()) === targetUrl
-        )
-      } catch {
-        return false
+    if (blockedNavigation) {
+      fail({
+        messageZh: `友链页面尝试跳转到不允许访问的地址：${blockedNavigation}`,
+        messageEn: `The friend-links page attempted to navigate to a blocked URL: ${blockedNavigation}`,
+        suggestionZh: '请避免跳转到 localhost、内网地址或保留 IP。',
+        suggestionEn: 'Please avoid redirects to localhost, private networks, or reserved IPs.'
+      })
+    }
+    if (!foundBacklink) {
+      const challenge = await page.locator('script[src*="/_guard/"]').count()
+      if (challenge) {
+        fail({
+          messageZh: '友链页面仍停留在浏览器验证页，暂时无法确认回链',
+          messageEn: 'The friend-links page is still showing a browser verification challenge',
+          suggestionZh: '请确认 GitHub Actions 可以正常访问友链页；若验证持续阻拦，可请维护者人工核实后使用 /force-approve。',
+          suggestionEn: 'Please allow GitHub Actions to access the page, or ask a maintainer to verify it manually before using /force-approve.'
+        })
       }
-    })
-
-    if (!hasBacklink) {
       fail({
         messageZh: `友链页面中没有找到指向 ${site.url} 的链接`,
         messageEn: `No backlink to ${site.url} was found on the friend-links page`,
-        suggestionZh: '请先在你的友链页面添加本站链接，并确保链接 href 指向本站首页。',
+        suggestionZh: '请先在你的友链页面添加本站链接，并确保链接 href 或 data-href 指向本站首页。',
         suggestionEn:
-          'Please add this site to your friend-links page first, and make sure the link href points to this site homepage.'
+          'Please add this site to your friend-links page first, and make sure the link href or data-href points to this site homepage.'
       })
     }
 
@@ -752,4 +790,4 @@ module.exports = async ({ github, context, core }) => {
   }
 }
 
-module.exports.testing = { parseIssueBody, updateLinksFile }
+module.exports.testing = { parseIssueBody, updateLinksFile, decodeLinkTarget, hasBacklink, waitForBacklink, validateFriendPage }
