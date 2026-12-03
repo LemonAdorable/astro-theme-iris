@@ -1,4 +1,17 @@
-import FlexSearch, { type DefaultDocumentSearchResults } from 'flexsearch'
+import { createSearchClient } from './search-client'
+import { setupSearchFacets } from './search-facets'
+import {
+  escapeSearchPattern,
+  parseSearchKeywords,
+  removeSearchKeyword,
+  type SearchMode
+} from './search-query'
+import {
+  matchesSearchFilters,
+  readSearchState,
+  SEARCH_STATE_KEY,
+  type FilterState
+} from './search-state'
 
 interface ContentDetails {
   slug: string
@@ -25,83 +38,13 @@ interface Item {
   [key: string]: any
 }
 
-type SearchType = 'basic' | 'tags'
-let searchType: SearchType = 'basic'
 let currentSearchTerm: string = ''
 
-// Encoder for CJK and other languages
-const encoder = (str: string): string[] => {
-  const tokens: string[] = []
-  let bufferStart = -1
-  let bufferEnd = -1
-  const lower = str.toLowerCase()
-
-  let i = 0
-  for (const char of lower) {
-    const code = char.codePointAt(0)!
-
-    const isCJK =
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff) ||
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0xac00 && code <= 0xd7af) ||
-      (code >= 0x20000 && code <= 0x2a6df)
-
-    const isWhitespace = code === 32 || code === 9 || code === 10 || code === 13
-
-    if (isCJK) {
-      if (bufferStart !== -1) {
-        tokens.push(lower.slice(bufferStart, bufferEnd))
-        bufferStart = -1
-      }
-      tokens.push(char)
-    } else if (isWhitespace) {
-      if (bufferStart !== -1) {
-        tokens.push(lower.slice(bufferStart, bufferEnd))
-        bufferStart = -1
-      }
-    } else {
-      if (bufferStart === -1) bufferStart = i
-      bufferEnd = i + char.length
-    }
-
-    i += char.length
-  }
-
-  if (bufferStart !== -1) {
-    tokens.push(lower.slice(bufferStart))
-  }
-
-  return tokens
-}
-
-let index = new FlexSearch.Document<Item>({
-  encode: encoder,
-  document: {
-    id: 'id',
-    tag: 'tags',
-    index: [
-      {
-        field: 'title',
-        tokenize: 'forward'
-      },
-      {
-        field: 'content',
-        tokenize: 'forward'
-      },
-      {
-        field: 'tags',
-        tokenize: 'forward'
-      }
-    ]
-  }
-})
+let currentSearchMode: SearchMode = 'keywords'
 
 const p = new DOMParser()
 const fetchContentCache: Map<string, Element[]> = new Map()
-const contextWindowWords = 30
 const numSearchResults = 8
-const numTagResults = 5
 
 function removeAllChildren(node: HTMLElement) {
   while (node.firstChild) {
@@ -119,7 +62,8 @@ function registerEscapeHandler(outsideContainer: HTMLElement | null, cb: () => v
   }
 
   function esc(e: KeyboardEvent) {
-    const isInput = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA'
+    const isInput =
+      document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA'
     if (e.key === 'Escape' || (e.key === 'q' && !isInput)) {
       e.preventDefault()
       // Blur active element to remove navigation focus artifacts
@@ -139,60 +83,47 @@ function registerEscapeHandler(outsideContainer: HTMLElement | null, cb: () => v
 }
 
 const tokenizeTerm = (term: string) => {
-  const tokens = term.split(/\s+/).filter((t) => t.trim() !== '')
-  const tokenLen = tokens.length
-  if (tokenLen > 1) {
-    for (let i = 1; i < tokenLen; i++) {
-      tokens.push(tokens.slice(0, i + 1).join(' '))
-    }
-  }
+  if (currentSearchMode === 'regex') return []
+  if (currentSearchMode === 'literal') return term ? [term] : []
+  const tokens = parseSearchKeywords(term).map((keyword) => keyword.value)
 
   return tokens.sort((a, b) => b.length - a.length) // always highlight longest terms first
 }
 
+function escapeHTML(value: string) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 function highlight(searchTerm: string, text: string, trim?: boolean) {
-  const tokenizedTerms = tokenizeTerm(searchTerm)
-  let tokenizedText = text.split(/\s+/).filter((t) => t !== '')
-
-  let startIndex = 0
-  let endIndex = tokenizedText.length - 1
-  if (trim) {
-    const includesCheck = (tok: string) =>
-      tokenizedTerms.some((term) => tok.toLowerCase().startsWith(term.toLowerCase()))
-    const occurrencesIndices = tokenizedText.map(includesCheck)
-
-    let bestSum = 0
-    let bestIndex = 0
-    for (let i = 0; i < Math.max(tokenizedText.length - contextWindowWords, 0); i++) {
-      const window = occurrencesIndices.slice(i, i + contextWindowWords)
-      const windowSum = window.reduce((total, cur) => total + (cur ? 1 : 0), 0)
-      if (windowSum >= bestSum) {
-        bestSum = windowSum
-        bestIndex = i
-      }
-    }
-
-    startIndex = Math.max(bestIndex - contextWindowWords, 0)
-    endIndex = Math.min(startIndex + 2 * contextWindowWords, tokenizedText.length - 1)
-    tokenizedText = tokenizedText.slice(startIndex, endIndex)
+  const terms = tokenizeTerm(searchTerm)
+  let snippet = text
+  let prefix = ''
+  let suffix = ''
+  if (trim && text.length > 400) {
+    const firstMatch = terms
+      .map((term) => text.toLowerCase().indexOf(term.toLowerCase()))
+      .filter((index) => index >= 0)
+    const start = Math.max(0, (firstMatch.length ? Math.min(...firstMatch) : 0) - 100)
+    snippet = text.slice(start, start + 400)
+    prefix = start ? '…' : ''
+    suffix = start + 400 < text.length ? '…' : ''
   }
-
-  const slice = tokenizedText
-    .map((tok) => {
-      // see if this tok is prefixed by any search terms
-      for (const searchTok of tokenizedTerms) {
-        if (tok.toLowerCase().includes(searchTok.toLowerCase())) {
-          const regex = new RegExp(searchTok.toLowerCase(), 'gi')
-          return tok.replace(regex, `<span class="highlight">$&</span>`)
-        }
-      }
-      return tok
-    })
-    .join(' ')
-
-  return `${startIndex === 0 ? '' : '...'}${slice}${
-    endIndex === tokenizedText.length - 1 ? '' : '...'
-  }`
+  if (!terms.length) return prefix + escapeHTML(snippet) + suffix
+  const regex = new RegExp(terms.map(escapeSearchPattern).join('|'), 'gi')
+  let html = prefix
+  let offset = 0
+  for (const match of snippet.matchAll(regex)) {
+    html +=
+      escapeHTML(snippet.slice(offset, match.index)) +
+      `<span class="highlight">${escapeHTML(match[0])}</span>`
+    offset = match.index + match[0].length
+  }
+  return html + escapeHTML(snippet.slice(offset)) + suffix
 }
 
 function highlightHTML(searchTerm: string, el: HTMLElement) {
@@ -209,7 +140,7 @@ function highlightHTML(searchTerm: string, el: HTMLElement) {
   const highlightTextNodes = (node: Node, term: string) => {
     if (node.nodeType === Node.TEXT_NODE) {
       const nodeText = node.nodeValue ?? ''
-      const regex = new RegExp(term.toLowerCase(), 'gi')
+      const regex = new RegExp(escapeSearchPattern(term), 'gi')
       const matches = nodeText.match(regex)
       if (!matches || matches.length === 0) return
       const spanContainer = document.createElement('span')
@@ -293,29 +224,123 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
   // Initialize filters
   const filtersContainer = searchElement.querySelector('.search-filters') as HTMLElement
   const dateSelect = filtersContainer?.querySelector('[data-filter="date"]') as HTMLSelectElement
-  const tagsMultiselect = filtersContainer?.querySelector('[data-filter="tags"]') as HTMLElement
   const typeMultiselect = filtersContainer?.querySelector('[data-filter="type"]') as HTMLElement
 
-  // Extract all unique tags from data
-  const allTags = new Set<string>()
-  for (const item of Object.values(data)) {
-    if (item.tags) {
-      item.tags.forEach((tag) => allTags.add(tag))
+  let currentFilters: FilterState = readSearchState(history.state?.[SEARCH_STATE_KEY])
+  const facets = setupSearchFacets(
+    container,
+    Object.values(data),
+    () => currentFilters,
+    triggerSearch
+  )
+  const filterToggle = container.querySelector<HTMLButtonElement>('.search-filter-toggle')!
+  let filtersExpanded = readSearchState(history.state?.[SEARCH_STATE_KEY]).filtersExpanded
+  const modeSelect = container.querySelector<HTMLSelectElement>('#search-mode')!
+  const queryClient = createSearchClient(Object.values(data))
+  function setFiltersExpanded(expanded: boolean) {
+    filterToggle.setAttribute('aria-expanded', String(expanded))
+    filterToggle.setAttribute('aria-label', expanded ? '收起筛选' : '展开筛选')
+    filtersContainer.hidden = !expanded
+    if (!expanded) facets.close()
+  }
+  filterToggle.addEventListener('click', () => {
+    filtersExpanded = !!filtersContainer.hidden
+    setFiltersExpanded(filtersExpanded)
+    saveSearch()
+  })
+  modeSelect.addEventListener('change', () => {
+    currentFilters.mode = modeSelect.value as SearchMode
+    triggerSearch()
+  })
+  const chips = container.querySelector<HTMLElement>('[data-search-chips]')!
+  const summary = container.querySelector<HTMLElement>('[data-search-summary]')!
+  function saveSearch(open = container.classList.contains('active')) {
+    history.replaceState(
+      {
+        ...history.state,
+        [SEARCH_STATE_KEY]: {
+          ...currentFilters,
+          query: searchBar.value,
+          filtersExpanded,
+          open
+        }
+      },
+      ''
+    )
+  }
+  function syncFilters() {
+    const filterCount =
+      currentFilters.tags.length +
+      currentFilters.types.length +
+      Number(!!currentFilters.category) +
+      Number(currentFilters.date !== 'all')
+    filterToggle.textContent = filterCount ? `筛选 · ${filterCount}` : '筛选'
+    modeSelect.value = currentFilters.mode
+    currentSearchMode = currentFilters.mode
+    searchBar.placeholder =
+      currentFilters.mode === 'regex'
+        ? '输入正则表达式，如 Astro|部署'
+        : currentFilters.mode === 'literal'
+          ? '输入完整文本，保留空格和符号…'
+          : '搜索文章、文档…'
+    dateSelect.value = currentFilters.date
+    facets.sync()
+    for (const [root, selected] of [[typeMultiselect, currentFilters.types]] as const) {
+      root.querySelectorAll<HTMLInputElement>('input').forEach((input) => {
+        input.checked =
+          input.value === 'all' ? selected.length === 0 : selected.includes(input.value)
+      })
+      const text = root.querySelector<HTMLElement>('.filter-multiselect-text')!
+      text.textContent =
+        selected.length === 0
+          ? '全部'
+          : selected.length > 1
+            ? `已选择 ${selected.length} 项`
+            : root.querySelector<HTMLInputElement>('input:checked')?.nextElementSibling
+                ?.textContent || selected[0]
     }
-  }
-  const sortedTags = Array.from(allTags).sort()
-
-  // Filter state
-  interface FilterState {
-    date: 'all' | 'year' | '6months' | '3months' | 'month'
-    tags: string[]
-    types: string[]
-  }
-
-  let currentFilters: FilterState = {
-    date: 'all',
-    tags: [],
-    types: []
+    chips.replaceChildren()
+    const addChip = (label: string, clear: () => void) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = label + ' ×'
+      button.setAttribute('aria-label', '清除' + label)
+      button.addEventListener('click', () => {
+        clear()
+        triggerSearch()
+      })
+      chips.append(button)
+    }
+    if (currentFilters.mode === 'keywords') {
+      parseSearchKeywords(searchBar.value).forEach((keyword) => {
+        addChip('关键词：' + keyword.value, () => {
+          searchBar.value = removeSearchKeyword(searchBar.value, keyword)
+        })
+      })
+    } else if (searchBar.value) {
+      const label = currentFilters.mode === 'regex' ? '正则' : '文本'
+      addChip(label + '：' + searchBar.value, () => {
+        searchBar.value = ''
+      })
+    }
+    currentFilters.tags.forEach((tag) =>
+      addChip('标签：' + tag, () => {
+        currentFilters.tags = currentFilters.tags.filter((value) => value !== tag)
+      })
+    )
+    currentFilters.types.forEach((type) =>
+      addChip('类型：' + (type === 'docs' ? '文档' : '文章'), () => {
+        currentFilters.types = currentFilters.types.filter((value) => value !== type)
+      })
+    )
+    if (currentFilters.category)
+      addChip('分类：' + currentFilters.category.split('/').join(' › '), () => {
+        currentFilters.category = ''
+      })
+    if (currentFilters.date !== 'all')
+      addChip('时间：' + dateSelect.selectedOptions[0].textContent, () => {
+        currentFilters.date = 'all'
+      })
   }
 
   // Initialize date select
@@ -323,110 +348,6 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     dateSelect.addEventListener('change', () => {
       currentFilters.date = dateSelect.value as FilterState['date']
       triggerSearch()
-    })
-  }
-
-  // Initialize tags multiselect
-  if (tagsMultiselect) {
-    const tagsButton = tagsMultiselect.querySelector('.filter-multiselect-button') as HTMLElement
-    const tagsDropdown = tagsMultiselect.querySelector(
-      '.filter-multiselect-dropdown'
-    ) as HTMLElement
-    const tagsText = tagsMultiselect.querySelector('.filter-multiselect-text') as HTMLElement
-
-    // Generate tag options
-    const allOption = document.createElement('div')
-    allOption.className = 'filter-multiselect-option'
-    const allCheckbox = document.createElement('input')
-    allCheckbox.type = 'checkbox'
-    allCheckbox.id = 'tags-all'
-    allCheckbox.value = 'all'
-    allCheckbox.checked = true
-    const allLabel = document.createElement('label')
-    allLabel.htmlFor = 'tags-all'
-    allLabel.textContent = '全部'
-    allOption.appendChild(allCheckbox)
-    allOption.appendChild(allLabel)
-    tagsDropdown.appendChild(allOption)
-
-    sortedTags.forEach((tag) => {
-      const option = document.createElement('div')
-      option.className = 'filter-multiselect-option'
-      const checkbox = document.createElement('input')
-      checkbox.type = 'checkbox'
-      checkbox.id = `tags-${tag}`
-      checkbox.value = tag
-      const label = document.createElement('label')
-      label.htmlFor = `tags-${tag}`
-      label.textContent = tag
-      option.appendChild(checkbox)
-      option.appendChild(label)
-      tagsDropdown.appendChild(option)
-    })
-
-    // Handle "全部" checkbox
-    allCheckbox.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked
-      if (checked) {
-        // Uncheck all other tags
-        tagsDropdown
-          .querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not(#tags-all)')
-          .forEach((cb) => {
-            cb.checked = false
-          })
-        currentFilters.tags = []
-        tagsText.textContent = '全部'
-      }
-      triggerSearch()
-    })
-
-    // Handle individual tag checkboxes
-    tagsDropdown
-      .querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not(#tags-all)')
-      .forEach((checkbox) => {
-        checkbox.addEventListener('change', () => {
-          // Uncheck "全部" if any tag is selected
-          if (checkbox.checked) {
-            allCheckbox.checked = false
-          }
-
-          // Update selected tags
-          const selectedTags = Array.from(
-            tagsDropdown.querySelectorAll<HTMLInputElement>(
-              'input[type="checkbox"]:not(#tags-all):checked'
-            )
-          ).map((cb) => cb.value)
-          currentFilters.tags = selectedTags
-
-          // Update button text
-          if (selectedTags.length === 0) {
-            allCheckbox.checked = true
-            tagsText.textContent = '全部'
-          } else if (selectedTags.length === 1) {
-            tagsText.textContent = selectedTags[0]
-          } else {
-            tagsText.textContent = `已选择 ${selectedTags.length} 项`
-          }
-
-          triggerSearch()
-        })
-      })
-
-    // Toggle dropdown
-    tagsButton.addEventListener('click', (e) => {
-      e.stopPropagation()
-      tagsMultiselect.classList.toggle('open')
-      // Close other multiselects
-      if (typeMultiselect) {
-        typeMultiselect.classList.remove('open')
-      }
-    })
-
-    // Close dropdown when clicking outside
-    document.addEventListener('click', (e) => {
-      if (!tagsMultiselect.contains(e.target as Node)) {
-        tagsMultiselect.classList.remove('open')
-      }
     })
   }
 
@@ -491,10 +412,7 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     typeButton.addEventListener('click', (e) => {
       e.stopPropagation()
       typeMultiselect.classList.toggle('open')
-      // Close other multiselects
-      if (tagsMultiselect) {
-        tagsMultiselect.classList.remove('open')
-      }
+      facets.close()
     })
 
     // Close dropdown when clicking outside
@@ -540,12 +458,15 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     })
   }
 
-  function hideSearch() {
+  function hideSearch(persist = true) {
+    searchRevision++
+    previewRevision++
+    queryClient.stop()
+    if (timeout !== null) clearTimeout(timeout)
+    if (persist) saveSearch(false)
     container.classList.remove('active')
     // Close all multiselect dropdowns
-    if (tagsMultiselect) {
-      tagsMultiselect.classList.remove('open')
-    }
+    facets.close()
     if (typeMultiselect) {
       typeMultiselect.classList.remove('open')
     }
@@ -554,7 +475,6 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
       container.style.opacity = '0'
       container.style.pointerEvents = 'none'
     })
-    searchBar.value = ''
     removeAllChildren(results)
     if (preview) {
       removeAllChildren(preview)
@@ -579,17 +499,15 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     scrollbarMarkers = []
     highlightElements = []
     searchLayout.classList.remove('display-results')
-    searchType = 'basic'
     // Reset to centered state - find searchSpace from container (which may be in body)
     const searchSpace = container.querySelector('.search-space') as HTMLElement
     if (searchSpace) {
       searchSpace.classList.add('centered')
     }
-    searchButton.focus()
+    if (persist) searchButton.focus()
   }
 
-  function showSearch(searchTypeNew: SearchType) {
-    searchType = searchTypeNew
+  function showSearch() {
     // Keep the modal outside the persisted header. Astro view transitions replace
     // the body, so reattach it if a previous navigation detached the node.
     if (container.parentElement !== document.body) {
@@ -608,7 +526,9 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     if (searchSpace) {
       searchSpace.classList.add('centered')
     }
-    searchBar.focus()
+    container.classList.add('active')
+    triggerSearch()
+    requestAnimationFrame(() => searchBar.focus())
   }
 
   let currentHover: HTMLElement | null = null
@@ -616,13 +536,14 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     if (e.key === 'k' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
       e.preventDefault()
       const searchBarOpen = container.classList.contains('active')
-      searchBarOpen ? hideSearch() : showSearch('basic')
+      searchBarOpen ? hideSearch() : showSearch()
       return
     } else if (e.shiftKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault()
-      const searchBarOpen = container.classList.contains('active')
-      searchBarOpen ? hideSearch() : showSearch('tags')
-      searchBar.value = '#'
+      filtersExpanded = true
+      showSearch()
+      const tagButton = container.querySelector<HTMLButtonElement>('[data-facet="tags"] > button')
+      if (tagButton?.getAttribute('aria-expanded') !== 'true') tagButton?.click()
       return
     }
 
@@ -631,42 +552,28 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     }
 
     if (!container.classList.contains('active')) return
-    if (e.key === 'Enter' && !e.isComposing) {
-      if (results.contains(document.activeElement)) {
-        const active = document.activeElement as HTMLElement
-        if (active.classList.contains('no-match')) return
-        await displayPreview(active)
-        active.click()
-      } else {
-        const anchor = document.getElementsByClassName('result-card')[0] as HTMLElement | null
-        if (!anchor || anchor.classList.contains('no-match')) return
-        await displayPreview(anchor)
-        anchor.click()
-      }
-    } else if (e.key === 'ArrowUp' || (e.shiftKey && e.key === 'Tab')) {
+    if (document.activeElement !== searchBar && !results.contains(document.activeElement)) return
+    if (e.isComposing) return
+    if (e.key === 'Enter') {
+      const active = results.contains(document.activeElement)
+        ? (document.activeElement as HTMLElement)
+        : results.querySelector<HTMLElement>('.result-card')
+      if (!active || active.classList.contains('no-match')) return
       e.preventDefault()
-      if (results.contains(document.activeElement)) {
-        const currentResult = currentHover || (document.activeElement as HTMLElement | null)
-        const prevResult = currentResult?.previousElementSibling as HTMLElement | null
-        if (prevResult) {
-          prevResult.focus()
-          await displayPreview(prevResult)
-        }
-      }
-    } else if (e.key === 'ArrowDown' || e.key === 'Tab') {
+      active.click()
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault()
-      if (document.activeElement === searchBar || currentHover !== null) {
-        const firstResult =
-          currentHover || (document.getElementsByClassName('result-card')[0] as HTMLElement | null)
-        const nextResult = firstResult?.nextElementSibling as HTMLElement | null
-        if (nextResult) {
-          nextResult.focus()
-          await displayPreview(nextResult)
-        } else if (!currentHover && firstResult) {
-          // If no current hover and we have a first result, focus it
-          firstResult.focus()
-          await displayPreview(firstResult)
-        }
+      const active = results.contains(document.activeElement) ? document.activeElement : null
+      const target = (
+        e.key === 'ArrowDown'
+          ? (active?.nextElementSibling ?? (!active ? results.firstElementChild : null))
+          : active?.previousElementSibling
+      ) as HTMLElement | null
+      if (target && !target.classList.contains('no-match')) {
+        target.focus()
+        await displayPreview(target)
+      } else if (e.key === 'ArrowUp' && active === results.firstElementChild) {
+        searchBar.focus()
       }
     }
   }
@@ -676,26 +583,10 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     return {
       id,
       slug,
-      title: searchType === 'tags' ? data[slug].title : highlight(term, data[slug].title ?? ''),
+      title: highlight(term, data[slug].title ?? ''),
       content: highlight(term, data[slug].content ?? '', true),
-      tags: highlightTags(term.substring(1), data[slug].tags)
+      tags: []
     }
-  }
-
-  function highlightTags(term: string, tags: string[]) {
-    if (!tags || searchType !== 'tags') {
-      return []
-    }
-
-    return tags
-      .map((tag) => {
-        if (tag.toLowerCase().includes(term.toLowerCase())) {
-          return `<li><p class="match-tag">#${tag}</p></li>`
-        } else {
-          return `<li><p>#${tag}</p></li>`
-        }
-      })
-      .slice(0, numTagResults)
   }
 
   const resultToHTML = ({ slug, title, tags }: Item) => {
@@ -710,7 +601,8 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     `
     itemTile.addEventListener('click', (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      hideSearch()
+      saveSearch(true)
+      hideSearch(false)
     })
 
     async function onMouseEnter(ev: MouseEvent) {
@@ -760,63 +652,17 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     }
   }
 
-  // Apply filters to results
   function applyFilters(resultIds: number[]): number[] {
-    return resultIds.filter((id) => {
-      const slug = idDataMap[id]
-      const item = data[slug]
-      if (!item) return false
-
-      // Date filter
-      if (currentFilters.date !== 'all' && item.publishDate) {
-        const publishDate = new Date(item.publishDate)
-        const now = new Date()
-        let cutoffDate: Date
-
-        switch (currentFilters.date) {
-          case 'year':
-            cutoffDate = new Date(now.getFullYear(), 0, 1)
-            break
-          case '6months':
-            cutoffDate = new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000)
-            break
-          case '3months':
-            cutoffDate = new Date(now.getTime() - 3 * 30 * 24 * 60 * 60 * 1000)
-            break
-          case 'month':
-            cutoffDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
-            break
-          default:
-            return true
-        }
-
-        if (publishDate < cutoffDate) return false
-      }
-
-      // Tags filter
-      if (currentFilters.tags.length > 0) {
-        const itemTags = item.tags || []
-        const hasMatchingTag = currentFilters.tags.some((selectedTag) =>
-          itemTags.some((tag) => tag.toLowerCase() === selectedTag.toLowerCase())
-        )
-        if (!hasMatchingTag) return false
-      }
-
-      // Type filter
-      if (currentFilters.types.length > 0) {
-        if (!currentFilters.types.includes(item.collection)) return false
-      }
-
-      return true
-    })
+    return resultIds.filter(
+      (id) => data[idDataMap[id]] && matchesSearchFilters(data[idDataMap[id]], currentFilters)
+    )
   }
 
-  // Trigger search update
   function triggerSearch() {
-    if (currentSearchTerm || searchLayout.classList.contains('display-results')) {
-      const event = new Event('input', { bubbles: true })
-      searchBar.dispatchEvent(event)
-    }
+    if (timeout !== null) clearTimeout(timeout)
+    syncFilters()
+    saveSearch()
+    void onType()
   }
 
   async function fetchContent(slug: string): Promise<Element[]> {
@@ -826,7 +672,10 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
 
     const targetUrl = resolveUrl(slug)
     const contents = await fetch(targetUrl)
-      .then((res) => res.text())
+      .then((res) => {
+        if (!res.ok) throw new Error(`Could not fetch ${targetUrl}: ${res.status}`)
+        return res.text()
+      })
       .then((contents) => {
         if (contents === undefined) {
           throw new Error(`Could not fetch ${targetUrl}`)
@@ -1196,7 +1045,9 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     viewportIndicatorEl.style.height = `${indicatorHeight}px`
   }
 
+  let previewRevision = 0
   async function displayPreview(el: HTMLElement | null) {
+    const revision = ++previewRevision
     if (!searchLayout || !enablePreview || !el || !preview) return
     const slug = el.id
     if (!slug) return
@@ -1217,6 +1068,7 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
       const innerDiv = await fetchContent(slug).then((contents) =>
         contents.flatMap((el) => [...highlightHTML(currentSearchTerm, el as HTMLElement).children])
       )
+      if (revision !== previewRevision || !el.isConnected) return
       previewInner = document.createElement('div')
       previewInner.classList.add('preview-inner')
 
@@ -1260,6 +1112,7 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
         }, 50)
       })
     } catch (error) {
+      if (revision !== previewRevision || !el.isConnected) return
       console.error('Error fetching preview:', error)
       previewInner = document.createElement('div')
       previewInner.classList.add('preview-inner')
@@ -1269,14 +1122,20 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     }
   }
 
-  async function onType(e: Event) {
-    if (!searchLayout || !index) return
-    currentSearchTerm = (e.target as HTMLInputElement).value
-    const hasSearchTerm = currentSearchTerm.trim() !== ''
+  let searchRevision = 0
+  async function onType() {
+    const revision = ++searchRevision
+    if (!searchLayout) return
+    currentSearchTerm = searchBar.value
+    const hasSearchTerm =
+      currentFilters.mode === 'literal' || currentFilters.mode === 'regex'
+        ? currentSearchTerm !== ''
+        : currentSearchTerm.trim() !== ''
     const hasActiveFilters =
       currentFilters.date !== 'all' ||
       currentFilters.tags.length > 0 ||
-      currentFilters.types.length > 0
+      currentFilters.types.length > 0 ||
+      currentFilters.category !== ''
 
     // Animate search space when user starts typing - find searchSpace from container (which may be in body)
     const searchSpace = container.querySelector('.search-space') as HTMLElement
@@ -1288,108 +1147,74 @@ async function setupSearch(searchElement: Element, _currentSlug: string, data: C
     }
 
     searchLayout.classList.toggle('display-results', hasSearchTerm || hasActiveFilters)
-    searchType = currentSearchTerm.startsWith('#') ? 'tags' : 'basic'
+    setFiltersExpanded(filtersExpanded ?? !!searching)
 
     let allIds: number[] = []
 
     if (hasSearchTerm) {
-      let searchResults: DefaultDocumentSearchResults<Item>
-      if (searchType === 'tags') {
-        currentSearchTerm = currentSearchTerm.substring(1).trim()
-        const separatorIndex = currentSearchTerm.indexOf(' ')
-        if (separatorIndex != -1) {
-          const tag = currentSearchTerm.substring(0, separatorIndex)
-          const query = currentSearchTerm.substring(separatorIndex + 1).trim()
-          searchResults = await index.searchAsync({
-            query: query,
-            limit: Math.max(numSearchResults, 10000),
-            index: ['title', 'content'],
-            tag: { tags: tag }
-          })
-          for (const searchResult of searchResults) {
-            searchResult.result = searchResult.result.slice(0, numSearchResults)
-          }
-          searchType = 'basic'
-          currentSearchTerm = query
-        } else {
-          searchResults = await index.searchAsync({
-            query: currentSearchTerm,
-            limit: numSearchResults,
-            index: ['tags']
-          })
-        }
-      } else if (searchType === 'basic') {
-        searchResults = await index.searchAsync({
-          query: currentSearchTerm,
-          limit: numSearchResults,
-          index: ['title', 'content']
-        })
-      } else {
+      try {
+        allIds = await queryClient.search(currentSearchTerm, currentFilters.mode)
+      } catch (error) {
+        if (revision !== searchRevision) return
+        summary.textContent = error instanceof Error ? error.message : '搜索失败，请重试'
+        summary.parentElement!.hidden = false
+        results.replaceChildren()
+        preview?.replaceChildren()
         return
       }
-
-      const getByField = (field: string): number[] => {
-        const results = searchResults.filter((x) => x.field === field)
-        return results.length === 0 ? [] : ([...results[0].result] as number[])
-      }
-
-      // order titles ahead of content
-      allIds = [
-        ...new Set([...getByField('title'), ...getByField('content'), ...getByField('tags')])
-      ]
     } else {
       // If no search term, show all items (will be filtered by filters)
       allIds = Array.from({ length: idDataMap.length }, (_, i) => i)
     }
 
-    // Apply filters
+    if (revision !== searchRevision) return
+    // Filter the complete candidate set before limiting visible results.
     const filteredIds = applyFilters(searching ? allIds : [])
-    const finalResults = filteredIds.map((id) => formatForDisplay(currentSearchTerm || '', id))
+    summary.textContent = searching
+      ? `找到 ${filteredIds.length} 条结果${filteredIds.length > numSearchResults ? `，显示前 ${numSearchResults} 条，请继续缩小范围` : ''}`
+      : ''
+    summary.parentElement!.hidden = !searching
+    const finalResults = filteredIds
+      .slice(0, numSearchResults)
+      .map((id) => formatForDisplay(currentSearchTerm || '', id))
     await displayResults(finalResults)
   }
 
   document.addEventListener('keydown', shortcutHandler)
-  searchButton.addEventListener('click', () => showSearch('basic'))
+  searchButton.addEventListener('click', () => showSearch())
   let timeout: ReturnType<typeof setTimeout> | null = null
   function onTypeLazy(e: Event) {
     if (timeout !== null) clearTimeout(timeout)
+    searchRevision++
+    syncFilters()
+    saveSearch()
     const value = (e.target as HTMLInputElement).value
     // If first char or empty, search immediately
     if (value.length <= 1) {
-      onType(e)
+      onType()
     } else {
-      timeout = setTimeout(() => onType(e), 150)
+      timeout = setTimeout(() => onType(), 150)
     }
   }
   searchBar.addEventListener('input', onTypeLazy)
-  registerEscapeHandler(container, hideSearch)
+  registerEscapeHandler(container, () => hideSearch())
 
-  await fillDocument(data)
   searchRoot.dataset.searchReady = 'true'
-}
-
-let indexPopulated = false
-let contentIndexPromise: Promise<ContentIndex> | undefined
-
-async function fillDocument(data: ContentIndex) {
-  if (indexPopulated) return
-  let id = 0
-  const promises: Array<Promise<unknown>> = []
-  for (const [slug, fileData] of Object.entries<ContentDetails>(data)) {
-    promises.push(
-      index.addAsync(id++, {
-        id,
-        slug: slug,
-        title: fileData.title,
-        content: fileData.content,
-        tags: fileData.tags
-      })
-    )
+  function restoreSearch() {
+    const state = readSearchState(history.state?.[SEARCH_STATE_KEY])
+    currentFilters = state
+    filtersExpanded = state.filtersExpanded
+    searchBar.value = state.query
+    syncFilters()
+    if (state.open) showSearch()
+    else hideSearch(false)
   }
-
-  await Promise.all(promises)
-  indexPopulated = true
+  document.addEventListener('astro:page-load', restoreSearch)
+  window.addEventListener('pageshow', restoreSearch)
+  restoreSearch()
 }
+
+let contentIndexPromise: Promise<ContentIndex> | undefined
 
 // Initialize search when DOM is ready
 export async function initSearch() {

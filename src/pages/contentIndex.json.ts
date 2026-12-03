@@ -7,7 +7,12 @@ import { unified } from 'unified'
 import { visit } from 'unist-util-visit'
 
 import { resolveContentId } from '@/utils/backlinks'
-import { getPostCategorySegments, getPostPath, getPostSlug } from '@/utils/content-paths'
+import {
+  getCategorySegments,
+  getPostCategorySegments,
+  getPostPath,
+  getPostSlug
+} from '@/utils/content-paths'
 
 interface ContentDetails {
   slug: string
@@ -187,7 +192,9 @@ const GET = async (_context: AstroGlobal) => {
       categories:
         entry.collection === 'blog'
           ? getPostCategorySegments(entry).map((category) => category.path)
-          : [],
+          : getCategorySegments(entry.id.split('/').slice(0, -1).join('/')).map(
+              (category) => category.path
+            ),
       links,
       collection: entry.collection,
       publishDate: entry.data.publishDate ? entry.data.publishDate.toISOString() : undefined

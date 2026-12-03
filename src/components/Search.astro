@@ -31,9 +31,25 @@ import './styles/search.css'
         name='search'
         type='text'
         aria-label='搜索'
-        placeholder='搜索文章...'
+        placeholder='搜索文章、文档…'
+        title='多个关键词用空格分隔，包含空格的词用双引号包裹；也可选择完整文本或正则表达式'
       />
-      <div class='search-filters'>
+      <button
+        class='search-filter-toggle'
+        type='button'
+        aria-label='展开筛选'
+        aria-expanded='false'
+        aria-controls='search-filter-panel'>筛选</button
+      >
+      <div id='search-filter-panel' class='search-filters' hidden>
+        <div class='filter-group'>
+          <label class='filter-label' for='search-mode'>匹配方式</label>
+          <select id='search-mode' class='filter-select' aria-label='匹配方式'>
+            <option value='keywords'>全部关键词</option>
+            <option value='literal'>完整文本</option>
+            <option value='regex'>正则表达式</option>
+          </select>
+        </div>
         <div class='filter-group'>
           <label class='filter-label'>时间范围</label>
           <select class='filter-select' data-filter='date'>
@@ -46,13 +62,71 @@ import './styles/search.css'
         </div>
         <div class='filter-group'>
           <label class='filter-label'>标签</label>
-          <div class='filter-multiselect' data-filter='tags'>
-            <button class='filter-multiselect-button' type='button' aria-label='选择标签'>
-              <span class='filter-multiselect-text'>全部</span>
-              <span class='filter-multiselect-arrow'>▼</span>
+          <div class='filter-multiselect' data-filter='tags' data-facet='tags'>
+            <button
+              class='filter-multiselect-button'
+              type='button'
+              aria-label='选择标签'
+              aria-expanded='false'
+              aria-controls='facet-tags'
+            >
+              <span class='filter-multiselect-text'>全部</span><span
+                class='filter-multiselect-arrow'>▼</span
+              >
             </button>
-            <div class='filter-multiselect-dropdown'>
-              <!-- 选项将由 JavaScript 动态生成 -->
+            <div
+              id='facet-tags'
+              class='filter-multiselect-dropdown facet-panel'
+              role='region'
+              aria-label='标签选择面板'
+            >
+              <div class='facet-toolbar'>
+                <input
+                  class='facet-search'
+                  type='search'
+                  placeholder='搜索标签…'
+                  aria-label='搜索标签'
+                  autocomplete='off'
+                /><button type='button' data-facet-close aria-label='关闭标签面板'>完成</button>
+              </div>
+              <div class='facet-selected' aria-label='已选标签'></div>
+              <div class='facet-navigation'></div>
+              <div class='facet-options'></div>
+            </div>
+          </div>
+        </div>
+        <div class='filter-group'>
+          <label class='filter-label'>分类</label>
+          <div class='filter-multiselect' data-filter='category' data-facet='category'>
+            <button
+              class='filter-multiselect-button'
+              type='button'
+              aria-label='选择分类'
+              aria-expanded='false'
+              aria-controls='facet-category'
+            >
+              <span class='filter-multiselect-text'>全部</span><span
+                class='filter-multiselect-arrow'>▼</span
+              >
+            </button>
+            <div
+              id='facet-category'
+              class='filter-multiselect-dropdown facet-panel'
+              role='region'
+              aria-label='分类选择面板'
+            >
+              <div class='facet-toolbar'>
+                <input
+                  class='facet-search'
+                  type='search'
+                  placeholder='搜索分类…'
+                  aria-label='搜索分类'
+                  autocomplete='off'
+                /><button type='button' data-facet-close aria-label='关闭分类面板'>完成</button>
+              </div>
+              <div class='facet-selected' aria-label='已选分类'></div>
+              <div class='facet-navigation'></div>
+              <div class='facet-options'></div>
             </div>
           </div>
         </div>
@@ -80,6 +154,9 @@ import './styles/search.css'
           </div>
         </div>
       </div>
+      <div class='search-selection' hidden>
+        <div data-search-chips></div><p data-search-summary role='status' aria-live='polite'></p>
+      </div>
       <div class='search-layout' data-preview='true'></div>
     </div>
   </div>
@@ -102,6 +179,8 @@ import './styles/search.css'
         })
         return loadPromise
       }
+
+      if (history.state?.irisSearch?.open) void loadSearch()
 
       button.addEventListener('pointerenter', () => loadSearch(), { once: true })
       button.addEventListener('focus', () => loadSearch(), { once: true })
